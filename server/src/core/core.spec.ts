@@ -166,6 +166,6 @@ it('база: сотрудник, архив и превращение груп�
   const msg = { chatId: -10, id: 2, userId: 1, ts: 100, replyTo: 1, needsReply: true };
   db.addMessages([msg]);
   db.migrateChat(-10, -1005);
-  expect(db.chats()).toEqual([{ id: -1005, title: 'x', messages: 1, first: 100, last: 100 }]);
+  expect(db.chats()).toMatchObject([{ id: -1005, title: 'x', messages: 1, first: 100, last: 100 }]);
   expect(db.messages()).toEqual([{ ...msg, chatId: -1005, id: 2 - 1e9, replyTo: 1 - 1e9 }]);
 });

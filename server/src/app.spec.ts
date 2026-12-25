@@ -278,7 +278,7 @@ describe('дашборд', () => {
     expect((await send(data)).body.added).toBe(0);
     expect((await send([]).expect(400)).body.message).toContain('не экспорт');
     await agent.post('/api/import').expect(400);
-    expect((await agent.get('/api/chats')).body).toEqual([{ id: -5, title: 'Архив', messages: 1, first: 1764500000, last: 1764500000 }]);
+    expect((await agent.get('/api/chats')).body).toEqual([{ id: -5, title: 'Архив', messages: 1, first: 1764500000, last: 1764500000, status: 'unknown', statusAt: null, proved: false }]);
   });
 });
 
@@ -395,7 +395,85 @@ describe('бот', () => {
     const done = await feed({ my_chat_member: {
       chat: GROUP, date: 1, from: { id, is_bot: false, first_name: 'A' },
       old_chat_member: { status: 'left', user: me }, new_chat_member: { status: 'member', user: me } } });
-    expect(done.map((c) => c.method)).toEqual([method]);
+    expect(done.map((c) => c.method).filter((m) => m !== 'getMe')).toEqual([method]);
+    expect(db.chats()).toHaveLength(id === ADMIN ? 1 : 0);
+  });
+
+  describe('доступ к чату', () => {
+    const me = { id: 1, is_bot: true, first_name: 'bot' };
+    let privacy: boolean;
+    let member: object;
+    const sent = () => calls.filter((c) => c.method === 'sendMessage');
+    const change = async (from: string, to: string, by = ADMIN) => {
+      await feed({ my_chat_member: { chat: GROUP, date: 1, from: { id: by, is_bot: false, first_name: 'Кто <то>' },
+        old_chat_member: { status: from, user: me }, new_chat_member: { status: to, user: me } } });
+      return sent();
+    };
+    const check = async () => {
+      calls = [];
+      await app.get(BotService).chats.check();
+      return sent();
+    };
+    const status = () => db.chatStatus(GROUP.id);
+
+    beforeEach(() => {
+      privacy = true;
+      member = { ok: true, result: { status: 'member' } };
+      app.get(BotService).bot.api.config.use((prev, method, payload) => {
+        if (method === 'getMe') return Promise.resolve({ ok: true, result: { ...me, can_read_all_group_messages: !privacy } }) as any;
+        return method === 'getChatMember' ? (Promise.resolve(member) as any) : prev(method, payload);
+      });
+    });
+
+    it('без доступа к сообщениям предупреждает, права админа чата исправляют', async () => {
+      config.adminIds.add(1001);
+      const [first, second] = await change('left', 'member');
+      expect(first).toMatchObject({ chat_id: ADMIN, parse_mode: 'HTML' });
+      expect(first.text).toMatch(/«Чат &lt;1&gt;», но не видит сообщения[^]*\/setprivacy[^]*Импорт прошлых сообщений/);
+      expect(second.chat_id).toBe(1001);
+      expect(second.text).not.toContain('Импорт прошлых');
+      expect(status()).toBe('blind');
+      expect(await check()).toEqual([]);
+      // Настройку выключили, но без повторного добавления она не действует.
+      privacy = false;
+      expect(await check()).toEqual([]);
+      expect(status()).toBe('blind');
+      expect((await change('member', 'administrator'))[0].text).toContain('Бот читает чат');
+      expect(status()).toBe('ok');
+    });
+
+    it('удаление: сообщает кто и что делать, повторно не пишет, возвращение видно', async () => {
+      privacy = false;
+      expect((await change('left', 'member'))[0].text).toContain('Бот читает чат');
+      const [lost] = await change('member', 'kicked', CLIENT);
+      expect(lost.text).toMatch(/Бота больше нет в чате[^]*Кто: Кто &lt;то&gt;[^]*Если удалили по ошибке/);
+      member = { ok: false, error_code: 403, description: 'Forbidden: bot was kicked from the supergroup chat' };
+      expect(await check()).toEqual([]);
+      expect(status()).toBe('lost');
+      expect((await change('kicked', 'member'))[0].text).toContain('Бот читает чат');
+      member = { ok: false, error_code: 500, description: 'Internal' };
+      expect(await check()).toEqual([]);
+      expect(status()).toBe('ok');
+      member = { ok: false, error_code: 403, description: 'Forbidden: bot was kicked from the supergroup chat' };
+      expect((await check())[0].text).toContain('Бота больше нет');
+    });
+
+    it('пришедшее сообщение доказывает доступ, команда боту нет', async () => {
+      await change('left', 'member');
+      await say(CLIENT, { text: '/id' }, GROUP);
+      expect(status()).toBe('blind');
+      await say(CLIENT, { text: 'привет' }, GROUP);
+      expect(sent()[0].text).toContain('Бот читает чат');
+      expect(await check()).toEqual([]);
+      expect(status()).toBe('ok');
+    });
+
+    it('чат из импорта, где бота не было, никого не тревожит', async () => {
+      db.upsertChat(-5, 'Архив');
+      member = { ok: false, error_code: 400, description: 'Bad Request: chat not found' };
+      expect(await check()).toEqual([]);
+      expect(db.chatStatus(-5)).toBe('absent');
+    });
   });
 
   it('служебные события, боты и анонимные админы не сохраняются', async () => {

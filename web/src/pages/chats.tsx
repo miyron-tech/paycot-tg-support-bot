@@ -1,11 +1,10 @@
 import { FileUp, MessagesSquare } from 'lucide-react'
 import { type DragEvent, useRef, useState } from 'react'
+import { ChatList } from '@/components/chat-list'
 import { Empty, Loaded, Page } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { type Chat, api } from '@/lib/api'
-import { useSession } from '@/lib/context'
-import { date, plural } from '@/lib/format'
 import { useApi, useSave } from '@/lib/queries'
 import { cn } from '@/lib/utils'
 
@@ -61,7 +60,6 @@ function Import() {
 }
 
 export function ChatsPage() {
-  const { timezone } = useSession()
   const query = useApi<Chat[]>('chats', 60_000)
   return (
     <Page title="Чаты">
@@ -69,19 +67,7 @@ export function ChatsPage() {
         {(chats) => !chats.length ? (
           <Empty icon={MessagesSquare} title="Чатов пока нет" text="Добавьте бота в группу с клиентами. Если его добавит не админ, бот сам выйдет." />
         ) : (
-          <Card className="gap-0 divide-y py-0">
-            {chats.map((c) => (
-              <div key={c.id} className="flex items-center justify-between gap-3 px-4 py-3">
-                <span className="flex min-w-0 flex-col">
-                  <span className="truncate font-medium">{c.title}</span>
-                  <span className="text-xs text-muted-foreground">
-                    {c.first && c.last ? `с ${date(c.first, timezone)} по ${date(c.last, timezone)}` : 'Сообщений ещё не было'}
-                  </span>
-                </span>
-                <span className="text-right whitespace-nowrap text-muted-foreground tabular-nums">{plural(c.messages, 'сообщение', 'сообщения', 'сообщений')}</span>
-              </div>
-            ))}
-          </Card>
+          <ChatList chats={chats} />
         )}
       </Loaded>
       <Import />

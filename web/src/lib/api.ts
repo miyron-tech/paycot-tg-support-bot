@@ -123,4 +123,14 @@ export interface Waiting {
   items: { clientId: number; client: string; chat: string; asked: number; seconds: number; link: string | null }[]
 }
 export interface Clients { items: Row[]; hidden: { id: number; name: string }[] }
-export interface Chat { id: number; title: string; messages: number; first: number | null; last: number | null }
+/** ok: читает; blind: в чате, но не видит сообщения; lost: удалён; absent: только импорт; unknown: ещё не проверен */
+export type ChatStatus = 'ok' | 'blind' | 'lost' | 'absent' | 'unknown'
+export interface Chat {
+  id: number
+  title: string
+  messages: number
+  first: number | null
+  last: number | null
+  status: ChatStatus
+  statusAt: number | null
+}

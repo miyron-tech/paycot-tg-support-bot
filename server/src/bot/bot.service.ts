@@ -9,6 +9,7 @@ import { ImportFailed, parseExport } from '../core/export.js';
 import { type Stats, needsReply, parseShift, shiftText } from '../core/metrics.js';
 import { Database } from '../database.js';
 import { StatsService } from '../stats.service.js';
+import { ChatStatuses } from './chat-status.js';
 
 const MAX_FILE = 20 * 1024 * 1024; // ограничение Bot API на скачивание
 
@@ -57,6 +58,7 @@ type Step = { step: 'user' } | { step: 'shift'; who: number | string };
 export class BotService implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly log = new Logger('Bot');
   readonly bot: Bot;
+  readonly chats: ChatStatuses;
   /** Незаконченное добавление сотрудника, по ID админа. */
   private readonly steps = new Map<number, Step>();
 
@@ -68,6 +70,7 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
     private readonly admins: Admins,
   ) {
     this.bot = new Bot(config.token || '0:test');
+    this.chats = new ChatStatuses(this.bot, db, admins);
     this.bot.catch(({ error, ctx }) => this.log.error(`Обновление ${ctx.update.update_id}: ${String(error)}`));
     this.bot.use((ctx, next) => {
       if (ctx.from && !ctx.from.is_bot) this.admins.recognize(ctx.from.id, ctx.from.username);
@@ -91,11 +94,13 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
   }
 
   async onApplicationShutdown() {
+    this.chats.stop();
     if (this.bot.isRunning()) await this.bot.stop();
   }
 
   private async run() {
     await this.bot.init();
+    this.chats.start();
     if (!this.bot.botInfo.can_read_all_group_messages) {
       this.log.warn(
         'Включён Privacy Mode: бот видит не все сообщения групп. Выключите его в @BotFather ' +
@@ -126,7 +131,7 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
       this.db.migrateChat(ctx.chat.id, ctx.message.migrate_to_chat_id);
     });
 
-    groups.on('message', (ctx) => {
+    groups.on('message', async (ctx) => {
       const m = ctx.message;
       // Служебные события, боты, каналы и анонимные админы не учитываются.
       if (!m.from || m.from.is_bot || m.sender_chat || !CONTENT.some((key) => m[key] !== undefined)) return;
@@ -140,21 +145,19 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
         replyTo: m.reply_to_message?.message_id ?? null,
         needsReply: needsReply(m.text ?? m.caption, Boolean(m.sticker)),
       }]);
+      await this.chats.saw(m);
     });
 
     groups.on('my_chat_member', async (ctx) => {
       const { old_chat_member: old, new_chat_member: fresh, from, chat } = ctx.myChatMember;
       const joined = ['left', 'kicked'].includes(old.status) && ['member', 'administrator', 'restricted'].includes(fresh.status);
-      if (!joined) return;
-      if (!this.admins.has(from.id)) {
+      if (joined && !this.admins.has(from.id)) {
         this.log.warn(`Бота добавил не админ ${from.id}, выхожу из ${chat.id}`);
         await ctx.leaveChat();
         return;
       }
-      this.db.upsertChat(chat.id, chat.title ?? String(chat.id));
-      await this.bot.api
-        .sendMessage(from.id, `✅ Начал сбор новых сообщений в добавленном чате.\n\n${IMPORT_HELP}`, { parse_mode: 'HTML' })
-        .catch(() => this.log.log(`Админ ${from.id} ещё не начал диалог с ботом`));
+      if (joined) this.db.upsertChat(chat.id, chat.title ?? String(chat.id));
+      await this.chats.changed(ctx.myChatMember, joined, IMPORT_HELP);
     });
   }
 

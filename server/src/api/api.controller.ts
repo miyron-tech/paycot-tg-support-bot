@@ -1,8 +1,9 @@
 import {
   BadRequestException, Body, ConflictException, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseIntPipe,
-  Patch, Post, Query, UploadedFile, UseInterceptors,
+  Patch, Post, Query, ServiceUnavailableException, UploadedFile, UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { BotService } from '../bot/bot.service.js';
 import { ImportFailed, parseExport } from '../core/export.js';
 import { Database } from '../database.js';
 import { StatsService } from '../stats.service.js';
@@ -12,7 +13,7 @@ const MAX_UPLOAD = 100 * 1024 * 1024;
 
 @Controller()
 export class ApiController {
-  constructor(private readonly db: Database, private readonly stats: StatsService) {}
+  constructor(private readonly db: Database, private readonly stats: StatsService, private readonly bots: BotService) {}
 
   @Get('overview')
   overview(@Query() { period }: PeriodQuery) {
@@ -99,6 +100,18 @@ export class ApiController {
   // --- чаты и история ---
   @Get('chats')
   chats() {
+    return this.db.chats();
+  }
+
+  /** Сверить состояние чатов с Telegram сейчас, не дожидаясь очередной проверки. */
+  @Post('chats/check')
+  @HttpCode(200)
+  async checkChats() {
+    try {
+      await this.bots.chats.check();
+    } catch {
+      throw new ServiceUnavailableException('Telegram не ответил. Попробуйте позже.');
+    }
     return this.db.chats();
   }
 

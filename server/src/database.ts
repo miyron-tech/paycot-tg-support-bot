@@ -7,7 +7,10 @@ import type { ChatExport } from './core/export.js';
 import type { Msg, Shift } from './core/metrics.js';
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chats (
+    id INTEGER PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'unknown',
+    status_at INTEGER, proved INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT,
     ignored INTEGER NOT NULL DEFAULT 0
@@ -45,7 +48,19 @@ export interface Employee {
   /** Начало смены, о которой уже напомнили. */
   reminded: number;
 }
-export interface Chat { id: number; title: string; messages: number; first: number | null; last: number | null }
+/**
+ * ok: бот читает чат; blind: бот в чате, но сообщений не видит; lost: бота удалили;
+ * absent: чат известен только по импорту; unknown: ещё не проверен.
+ */
+export type ChatStatus = 'ok' | 'blind' | 'lost' | 'absent' | 'unknown';
+export interface Chat {
+  id: number; title: string; messages: number; first: number | null; last: number | null;
+  status: ChatStatus;
+  /** Когда состояние изменилось. */
+  statusAt: number | null;
+  /** Сообщения приходят, хотя по настройкам не должны. */
+  proved: boolean;
+}
 export interface Session { id: string; user_id: number; expires: number; token: string; previous: string | null; rotated: number }
 
 /** Тексты сообщений не хранятся: только автор, время и признаки. */
@@ -61,13 +76,16 @@ export class Database implements OnApplicationShutdown {
     this.db.pragma('journal_mode = WAL');
     this.db.exec(SCHEMA);
     // Колонки, которых нет в базах прежних версий.
-    const columns = new Set(this.all<{ name: string }>('PRAGMA table_info(employees)').map((c) => c.name));
-    for (const [name, type] of [
-      ['role', "TEXT NOT NULL DEFAULT 'support'"],
-      ['reachable', 'INTEGER NOT NULL DEFAULT 0'],
-      ['reminded', 'INTEGER NOT NULL DEFAULT 0'],
+    for (const [table, name, type] of [
+      ['employees', 'role', "TEXT NOT NULL DEFAULT 'support'"],
+      ['employees', 'reachable', 'INTEGER NOT NULL DEFAULT 0'],
+      ['employees', 'reminded', 'INTEGER NOT NULL DEFAULT 0'],
+      ['chats', 'status', "TEXT NOT NULL DEFAULT 'unknown'"],
+      ['chats', 'status_at', 'INTEGER'],
+      ['chats', 'proved', 'INTEGER NOT NULL DEFAULT 0'],
     ]) {
-      if (!columns.has(name)) this.db.exec(`ALTER TABLE employees ADD COLUMN ${name} ${type}`);
+      const columns = this.all<{ name: string }>(`PRAGMA table_info(${table})`);
+      if (!columns.some((c) => c.name === name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
     }
   }
 
@@ -96,7 +114,7 @@ export class Database implements OnApplicationShutdown {
 
   saveExport(data: ChatExport): number {
     return this.db.transaction(() => {
-      this.run('INSERT OR IGNORE INTO chats VALUES (?,?)', data.chatId, data.title);
+      this.run('INSERT OR IGNORE INTO chats(id, title) VALUES (?,?)', data.chatId, data.title);
       const insert = this.db.prepare('INSERT OR IGNORE INTO users(id, name) VALUES (?,?)');
       for (const [id, name] of data.users) insert.run(id, name);
       return this.addMessages(data.messages);
@@ -116,7 +134,7 @@ export class Database implements OnApplicationShutdown {
 
   // --- чаты ---
   upsertChat(id: number, title: string) {
-    this.run('INSERT INTO chats VALUES (?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title', id, title);
+    this.run('INSERT INTO chats(id, title) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title', id, title);
   }
 
   migrateChat(from: number, to: number) {
@@ -132,10 +150,28 @@ export class Database implements OnApplicationShutdown {
   }
 
   chats(): Chat[] {
-    return this.all<Chat>(
-      `SELECT c.id, c.title, COUNT(m.id) AS messages, MIN(m.ts) AS first, MAX(m.ts) AS last
+    return this.all<Omit<Chat, 'proved'> & { proved: number }>(
+      `SELECT c.id, c.title, COUNT(m.id) AS messages, MIN(m.ts) AS first, MAX(m.ts) AS last,
+         c.status, c.status_at AS statusAt, c.proved
        FROM chats c LEFT JOIN messages m ON m.chat_id = c.id GROUP BY c.id ORDER BY last DESC, c.title`,
-    );
+    ).map((c) => ({ ...c, proved: Boolean(c.proved) }));
+  }
+
+  // Состояние чата на статистику не влияет, поэтому version не растёт.
+  chatStatus(id: number): ChatStatus | undefined {
+    return this.all<{ status: ChatStatus }>('SELECT status FROM chats WHERE id=?', id)[0]?.status;
+  }
+
+  chatTitle(id: number): string {
+    return this.all<{ title: string }>('SELECT title FROM chats WHERE id=?', id)[0]?.title ?? String(id);
+  }
+
+  setChatStatus(id: number, status: ChatStatus, at: number) {
+    this.db.prepare('UPDATE chats SET status=?, status_at=? WHERE id=?').run(status, at, id);
+  }
+
+  setChatProved(id: number, proved: boolean) {
+    this.db.prepare('UPDATE chats SET proved=? WHERE id=?').run(Number(proved), id);
   }
 
   // --- люди ---
