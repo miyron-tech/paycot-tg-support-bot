@@ -1,0 +1,181 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
+import Sqlite from 'better-sqlite3';
+import { Config } from './config.js';
+import type { ChatExport } from './core/export.js';
+import type { Msg, Shift } from './core/metrics.js';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, username TEXT,
+    ignored INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS employees (
+    user_id INTEGER PRIMARY KEY, shift_start INTEGER NOT NULL, shift_end INTEGER NOT NULL,
+    days TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS messages (
+    chat_id INTEGER NOT NULL, id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL, reply_to INTEGER, needs_reply INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires INTEGER NOT NULL,
+    token TEXT NOT NULL, previous TEXT, rotated INTEGER NOT NULL
+);
+`;
+/** Так Telegram Desktop нумерует в экспорте сообщения группы до превращения в супергруппу. */
+const MIGRATED_SHIFT = -1_000_000_000;
+
+export interface User { id: number; name: string; username: string | null; ignored: number }
+export interface Employee { shift: Shift; active: boolean }
+export interface Chat { id: number; title: string; messages: number; first: number | null; last: number | null }
+export interface Session { id: string; user_id: number; expires: number; token: string; previous: string | null; rotated: number }
+
+/** Тексты сообщений не хранятся: только автор, время и признаки. */
+@Injectable()
+export class Database implements OnApplicationShutdown {
+  private readonly db: Sqlite.Database;
+  /** Растёт при каждом изменении данных, от которых зависит статистика. */
+  version = 0;
+
+  constructor(config: Config) {
+    if (config.dbPath !== ':memory:') mkdirSync(dirname(config.dbPath), { recursive: true });
+    this.db = new Sqlite(config.dbPath);
+    this.db.pragma('journal_mode = WAL');
+    this.db.exec(SCHEMA);
+  }
+
+  onApplicationShutdown() {
+    this.db.close();
+  }
+
+  private run(sql: string, ...args: unknown[]): number {
+    this.version++;
+    return this.db.prepare(sql).run(...args).changes;
+  }
+
+  private all<T>(sql: string, ...args: unknown[]): T[] {
+    return this.db.prepare(sql).all(...args) as T[];
+  }
+
+  // --- сообщения ---
+  addMessages(messages: Msg[]): number {
+    this.version++;
+    const insert = this.db.prepare('INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?,?)');
+    return this.db.transaction(() =>
+      messages.reduce(
+        (n, m) => n + insert.run(m.chatId, m.id, m.userId, m.ts, m.replyTo, Number(m.needsReply)).changes, 0),
+    )();
+  }
+
+  saveExport(data: ChatExport): number {
+    return this.db.transaction(() => {
+      this.run('INSERT OR IGNORE INTO chats VALUES (?,?)', data.chatId, data.title);
+      const insert = this.db.prepare('INSERT OR IGNORE INTO users(id, name) VALUES (?,?)');
+      for (const [id, name] of data.users) insert.run(id, name);
+      return this.addMessages(data.messages);
+    })();
+  }
+
+  messages(): Msg[] {
+    const rows = this.db.prepare('SELECT chat_id, id, user_id, ts, reply_to, needs_reply FROM messages').raw().all();
+    return (rows as number[][]).map(([chatId, id, userId, ts, replyTo, needs]) => (
+      { chatId, id, userId, ts, replyTo, needsReply: Boolean(needs) }
+    ));
+  }
+
+  // --- чаты ---
+  upsertChat(id: number, title: string) {
+    this.run('INSERT INTO chats VALUES (?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title', id, title);
+  }
+
+  migrateChat(from: number, to: number) {
+    this.db.transaction(() => {
+      this.run(
+        'UPDATE OR IGNORE messages SET chat_id=?, id=id+?, reply_to=reply_to+? WHERE chat_id=?',
+        to, MIGRATED_SHIFT, MIGRATED_SHIFT, from,
+      );
+      this.run('DELETE FROM messages WHERE chat_id=?', from);
+      this.run('UPDATE OR IGNORE chats SET id=? WHERE id=?', to, from);
+      this.run('DELETE FROM chats WHERE id=?', from);
+    })();
+  }
+
+  chats(): Chat[] {
+    return this.all<Chat>(
+      `SELECT c.id, c.title, COUNT(m.id) AS messages, MIN(m.ts) AS first, MAX(m.ts) AS last
+       FROM chats c LEFT JOIN messages m ON m.chat_id = c.id GROUP BY c.id ORDER BY last DESC, c.title`,
+    );
+  }
+
+  // --- люди ---
+  upsertUser(id: number, name: string, username: string | null = null) {
+    this.run(
+      `INSERT INTO users(id, name, username) VALUES (?,?,?)
+       ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username`,
+      id, name, username,
+    );
+  }
+
+  users(): Map<number, User> {
+    return new Map(this.all<User>('SELECT * FROM users').map((u) => [u.id, u]));
+  }
+
+  /** Ник мог перейти к другому человеку: при неоднозначности не угадываем. */
+  findUsername(username: string): User | undefined {
+    const rows = this.all<User>('SELECT * FROM users WHERE username = ? COLLATE NOCASE', username);
+    return rows.length === 1 ? rows[0] : undefined;
+  }
+
+  setIgnored(id: number, ignored: boolean): boolean {
+    return this.run('UPDATE users SET ignored=? WHERE id=?', Number(ignored), id) === 1;
+  }
+
+  // --- сотрудники ---
+  setEmployee(id: number, shift: Shift) {
+    this.run(
+      `INSERT INTO employees VALUES (?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET
+       shift_start=excluded.shift_start, shift_end=excluded.shift_end, days=excluded.days`,
+      id, shift.start, shift.end, shift.days.join(''),
+    );
+  }
+
+  setActive(id: number, active: boolean) {
+    this.run('UPDATE employees SET active=? WHERE user_id=?', Number(active), id);
+  }
+
+  deleteEmployee(id: number): boolean {
+    return this.run('DELETE FROM employees WHERE user_id=?', id) === 1;
+  }
+
+  employees(): Map<number, Employee> {
+    const rows = this.all<{ user_id: number; shift_start: number; shift_end: number; days: string; active: number }>(
+      'SELECT * FROM employees',
+    );
+    return new Map(rows.map((r) => [
+      r.user_id,
+      { shift: { start: r.shift_start, end: r.shift_end, days: r.days.split('').map(Number) }, active: Boolean(r.active) },
+    ]));
+  }
+
+  // --- сессии дашборда ---
+  createSession(s: Session) {
+    this.db.prepare('DELETE FROM sessions WHERE expires <= ?').run(s.rotated);
+    this.db.prepare('INSERT INTO sessions VALUES (@id, @user_id, @expires, @token, @previous, @rotated)').run(s);
+  }
+
+  session(id: string): Session | undefined {
+    return this.db.prepare('SELECT * FROM sessions WHERE id=?').get(id) as Session | undefined;
+  }
+
+  rotateSession(id: string, token: string, now: number) {
+    this.db.prepare('UPDATE sessions SET previous=token, token=?, rotated=? WHERE id=?').run(token, now, id);
+  }
+
+  deleteSession(id: string) {
+    this.db.prepare('DELETE FROM sessions WHERE id=?').run(id);
+  }
+}

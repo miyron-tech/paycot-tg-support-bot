@@ -1,0 +1,273 @@
+import { strToU8 } from 'fflate';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import type { Update } from 'grammy/types';
+import request from 'supertest';
+import { createApp } from './app.js';
+import { AuthService } from './auth/auth.service.js';
+import { BotService } from './bot/bot.service.js';
+import { Config } from './config.js';
+import { Database } from './database.js';
+
+const [ADMIN, SUP, CLIENT] = [1000, 100, 1];
+const GROUP = { id: -1001234567890, type: 'supergroup', title: 'Чат <1>' };
+const now = () => Math.floor(Date.now() / 1000);
+
+let app: NestExpressApplication;
+let config: Config;
+let db: Database;
+let auth: AuthService;
+let calls: { method: string; text: string; [key: string]: any }[];
+let updateId: number;
+
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  config = new Config();
+  config.adminIds = new Set([ADMIN]);
+  app = await createApp(config, { logger: false });
+  await app.init();
+  db = app.get(Database);
+  auth = app.get(AuthService);
+  calls = [];
+  updateId = 0;
+  const { bot } = app.get(BotService);
+  bot.botInfo = { id: 1, is_bot: true, first_name: 'bot', username: 'sla_bot' } as any;
+  bot.api.config.use((_prev, method, payload) => {
+    calls.push({ method, text: '', ...(payload as object) });
+    return Promise.resolve({ ok: true, result: { file_path: 'x.json' } }) as any;
+  });
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  await app.close();
+});
+
+const http = () => request(app.getHttpServer());
+async function feed(update: object) {
+  calls = [];
+  await app.get(BotService).bot.handleUpdate({ update_id: ++updateId, ...update } as Update);
+  return calls;
+}
+function say(uid: number, body: object, chat: object = { id: uid, type: 'private', first_name: 'A' }, date = now()) {
+  const text = (body as { text?: string }).text;
+  const entities = text?.startsWith('/') ? [{ type: 'bot_command', offset: 0, length: text.split(' ')[0].length }] : undefined;
+  return feed({
+    message: { message_id: updateId + 10, date, chat, from: { id: uid, is_bot: false, first_name: `U<${uid}>` }, entities, ...body },
+  });
+}
+async function login() {
+  const res = await http().post('/api/auth/login').send({ code: auth.issueCode(ADMIN) }).expect(200);
+  return { token: res.body.accessToken as string, cookie: res.get('Set-Cookie')![0] };
+}
+const DAYS = [0, 1, 2, 3, 4, 5, 6];
+const ALWAYS = { start: '00:00', end: '00:00', days: DAYS };
+
+describe('вход', () => {
+  it('без токена закрыто всё, кроме входа', async () => {
+    const paths = ['overview', 'waiting', 'employees', 'employees/1', 'candidates', 'clients', 'clients/1', 'chats'];
+    for (const path of paths) await http().get(`/api/${path}`).expect(401);
+    await http().post('/api/import').expect(401);
+    await http().post('/api/employees').send({ id: 1, shift: ALWAYS }).expect(401);
+    await http().get('/api/auth/info').expect(200, { bot: 'sla_bot' });
+  });
+
+  it('бот выдаёт админу одноразовый код', async () => {
+    const [reply] = await say(ADMIN, { text: '/login' });
+    const code = /<code>(.+?)<\/code>/.exec(reply.text)![1];
+    const res = await http().post('/api/auth/login').send({ code: ` ${code.toLowerCase()} ` }).expect(200);
+    expect(res.body.user).toEqual({ id: ADMIN, name: `U<${ADMIN}>` });
+    expect(res.get('Set-Cookie')![0]).toMatch(/HttpOnly.*SameSite=Strict/);
+    await http().post('/api/auth/login').send({ code }).expect(401);
+    expect(await say(CLIENT, { text: '/login' })).toEqual([]);
+  });
+
+  it('код живёт 5 минут, новый отменяет прежний', async () => {
+    const old = auth.issueCode(ADMIN);
+    const fresh = auth.issueCode(ADMIN);
+    await http().post('/api/auth/login').send({ code: old }).expect(401);
+    vi.advanceTimersByTime(5 * 60_000);
+    await http().post('/api/auth/login').send({ code: fresh }).expect(401);
+    await http().post('/api/auth/login').send({}).expect(400);
+  });
+
+  it('access живёт 30 минут, сессия неделю от входа', async () => {
+    let { token, cookie } = await login();
+    const open = (t: string) => http().get('/api/chats').set('Authorization', `Bearer ${t}`);
+    vi.advanceTimersByTime(29 * 60_000);
+    await open(token).expect(200);
+    vi.advanceTimersByTime(2 * 60_000);
+    await open(token).expect(401);
+
+    for (let day = 0; day < 6; day++) {
+      vi.advanceTimersByTime(86400_000);
+      const res = await http().post('/api/auth/refresh').set('Cookie', cookie).expect(200);
+      token = res.body.accessToken;
+      cookie = res.get('Set-Cookie')![0];
+      await open(token).expect(200);
+    }
+    vi.advanceTimersByTime(86400_000);
+    await http().post('/api/auth/refresh').set('Cookie', cookie).expect(401);
+  });
+
+  it('повтор старого refresh-токена закрывает сессию, но две вкладки сразу работают', async () => {
+    const { cookie } = await login();
+    const next = (await http().post('/api/auth/refresh').set('Cookie', cookie).expect(200)).get('Set-Cookie')![0];
+    const second = await http().post('/api/auth/refresh').set('Cookie', cookie).expect(200);
+    expect(second.get('Set-Cookie')).toBeUndefined();
+    vi.advanceTimersByTime(61_000);
+    await http().post('/api/auth/refresh').set('Cookie', cookie).expect(401);
+    await http().post('/api/auth/refresh').set('Cookie', next).expect(401);
+  });
+
+  it('выход и снятие прав админа действуют сразу, refresh не подходит как access', async () => {
+    const { token, cookie } = await login();
+    const refresh = /refresh=([^;]+)/.exec(cookie)![1];
+    await http().get('/api/chats').set('Authorization', `Bearer ${refresh}`).expect(401);
+    await http().post('/api/auth/logout').set('Cookie', cookie).expect(204);
+    await http().get('/api/chats').set('Authorization', `Bearer ${token}`).expect(401);
+
+    const other = await login();
+    config.adminIds.clear();
+    await http().get('/api/chats').set('Authorization', `Bearer ${other.token}`).expect(401);
+    await http().post('/api/auth/refresh').set('Cookie', other.cookie).expect(401);
+  });
+});
+
+it('неизвестные адреса API и чужие методы дают 404, а не страницу дашборда', async () => {
+  config.webDir = '/нет такой папки';
+  await http().get('/api/nope').set('Authorization', `Bearer ${(await login()).token}`).expect(404);
+  await http().post('/employees').expect(404);
+});
+
+describe('дашборд', () => {
+  let agent: ReturnType<typeof request.agent>;
+  beforeEach(async () => {
+    vi.setSystemTime(new Date('2025-12-03T07:00:00Z')); // среда, 12:00 в Алматы
+    agent = request.agent(app.getHttpServer()).set('Authorization', `Bearer ${(await login()).token}`);
+  });
+
+  it('сотрудник: добавить, изменить, в архив, удалить; статистика пересчитывается', async () => {
+    await say(CLIENT, { text: 'Где деньги?' }, GROUP, now() - 60);
+    await say(SUP, { text: 'Смотрю' }, GROUP, now() - 30);
+    expect((await agent.get('/api/candidates')).body.map((u: any) => u.id)).toEqual([CLIENT, SUP]);
+    expect((await agent.get('/api/overview')).body.hasEmployees).toBe(false);
+
+    await agent.post('/api/employees').send({ id: SUP, shift: ALWAYS }).expect(201);
+    await agent.post('/api/employees').send({ id: SUP, shift: ALWAYS }).expect(409);
+    const overview = (await agent.get('/api/overview?period=d').expect(200)).body;
+    expect(overview.stats).toEqual({ count: 1, offShift: 0, avg: 30, median: 30, max: 30 });
+    expect(overview.series.at(-2)).toEqual({ at: '2025-12-03T11:00', avg: 30, count: 1 });
+    expect(overview.series).toHaveLength(13);
+    expect(overview.duty).toMatchObject({ now: true, people: [{ id: SUP }] });
+    expect((await agent.get('/api/overview?period=w')).body.series).toHaveLength(7);
+    expect((await agent.get(`/api/clients/${CLIENT}?period=a`)).body).toMatchObject({ stats: { avg: 30 }, rows: [{ id: SUP }] });
+    expect((await agent.get(`/api/employees/${SUP}`)).body.rows[0]).toMatchObject({ id: CLIENT, avg: 30 });
+
+    await agent.patch(`/api/employees/${SUP}`).send({ shift: { start: '18:00', end: '02:30', days: [4, 2] } }).expect(204);
+    let [employee] = (await agent.get('/api/employees')).body;
+    expect(employee).toMatchObject({ shift: { start: 1080, end: 150, days: [2, 4] }, onShift: false, stats: { count: 0, offShift: 1 } });
+    await agent.patch(`/api/employees/${SUP}`).send({ active: false }).expect(204);
+    [employee] = (await agent.get('/api/employees')).body;
+    expect(employee.active).toBe(false);
+    await agent.delete(`/api/employees/${SUP}`).expect(204);
+    await agent.delete(`/api/employees/${SUP}`).expect(404);
+    await agent.get(`/api/employees/${SUP}`).expect(404);
+  });
+
+  it.each([
+    { id: SUP }, { id: 'x', shift: ALWAYS }, { id: SUP, shift: { ...ALWAYS, days: [] } },
+    { id: SUP, shift: { ...ALWAYS, days: [7] } }, { id: SUP, shift: { ...ALWAYS, days: [1, 1] } },
+    { id: SUP, shift: { ...ALWAYS, start: '24:00' } }, { id: SUP, shift: 'x' },
+  ])('отклоняет сотрудника %j', async (body) => {
+    await agent.post('/api/employees').send(body).expect(400);
+    expect(db.employees().size).toBe(0);
+  });
+
+  it('ждут ответа: ссылка на сообщение и время только в смену', async () => {
+    db.setEmployee(SUP, { start: 11 * 60 + 50, end: 18 * 60, days: DAYS });
+    await say(CLIENT, { text: 'Алло?' }, GROUP, now() - 3600);
+    const { body } = await agent.get('/api/waiting').expect(200);
+    expect(body).toMatchObject({ onShift: true, items: [{ clientId: CLIENT, chat: 'Чат <1>', seconds: 600 }] });
+    expect(body.items[0].link).toBe('https://t.me/c/1234567890/10');
+    expect((await say(ADMIN, { text: '/wait' }))[0].text).toContain('U&lt;1&gt;</a> (Чат &lt;1&gt;): 10 мин');
+  });
+
+  it('клиента можно скрыть и вернуть', async () => {
+    db.setEmployee(SUP, { start: 0, end: 0, days: DAYS });
+    await say(CLIENT, { text: '?' }, GROUP, now() - 60);
+    await say(SUP, { text: 'да' }, GROUP, now() - 30);
+    await agent.patch(`/api/clients/${CLIENT}`).send({ ignored: true }).expect(204);
+    expect((await agent.get('/api/clients')).body).toEqual({ items: [], hidden: [{ id: CLIENT, name: 'U<1>' }] });
+    await agent.patch(`/api/clients/${CLIENT}`).send({ ignored: false }).expect(204);
+    expect((await agent.get('/api/clients')).body.items).toHaveLength(1);
+    await agent.patch('/api/clients/555').send({ ignored: true }).expect(404);
+    await agent.get('/api/clients?period=x').expect(400);
+  });
+
+  it('импорт файлом', async () => {
+    const data = { type: 'private_group', id: 5, name: 'Архив', messages: [
+      { id: 1, type: 'message', date_unixtime: '1764500000', from: 'Аня', from_id: 'user1', text: 'Где?' }] };
+    const send = (body: unknown) => agent.post('/api/import').attach('file', Buffer.from(strToU8(JSON.stringify(body))), 'result.json');
+    expect((await send(data).expect(200)).body).toEqual({ title: 'Архив', total: 1, added: 1 });
+    expect((await send(data)).body.added).toBe(0);
+    expect((await send([]).expect(400)).body.message).toContain('не экспорт');
+    await agent.post('/api/import').expect(400);
+    expect((await agent.get('/api/chats')).body).toEqual([{ id: -5, title: 'Архив', messages: 1, first: 1764500000, last: 1764500000 }]);
+  });
+});
+
+describe('бот', () => {
+  it('добавляет сотрудника: выбор, ошибка в смене, сохранение', async () => {
+    expect((await say(ADMIN, { text: '/add' }))[0].reply_markup.keyboard[0][0].request_users).toBeDefined();
+    await say(ADMIN, { users_shared: { request_id: 1, users: [{ user_id: SUP, first_name: 'Саппорт' }] } });
+    expect((await say(ADMIN, { text: 'утром' }))[0].text).toContain('Не понял');
+    expect((await say(ADMIN, { text: '22-6 пн-пт' }))[0].text).toContain('22:00–06:00, пн-пт');
+    expect(db.employees().get(SUP)?.shift).toEqual({ start: 1320, end: 360, days: [0, 1, 2, 3, 4] });
+    expect((await say(ADMIN, { text: '/stats' }))[0].text).toContain('Среднее время ответа');
+  });
+
+  it('добавляет по нику, пересылке и ID', async () => {
+    await say(ADMIN, { text: '/add' });
+    expect((await say(ADMIN, { text: '@Some_Sup' }))[0].text).toContain('Выбрать сотрудника');
+    db.upsertUser(SUP, 'Саппорт', 'some_sup');
+    expect((await say(ADMIN, { text: '@Some_Sup' }))[0].text).toContain('время смены');
+    await say(ADMIN, { text: '/add' });
+    const origin = { type: 'user', date: 1, sender_user: { id: 7, is_bot: false, first_name: 'Пётр' } };
+    expect((await say(ADMIN, { text: 'x', forward_origin: origin }))[0].text).toContain('время смены');
+    await say(ADMIN, { text: '/add' });
+    expect((await say(ADMIN, { text: '777' }))[0].text).toContain('время смены');
+    expect(db.users().get(7)?.name).toBe('Пётр');
+  });
+
+  it('чужим отвечает только на /id', async () => {
+    for (const text of ['/start', '/add', '/stats', '/wait', 'привет']) expect(await say(CLIENT, { text })).toEqual([]);
+    expect((await say(CLIENT, { text: '/id' }))[0].text).toContain(String(CLIENT));
+  });
+
+  it('импортирует присланный файл', async () => {
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response('<html>')));
+    const replies = await say(ADMIN, { document: { file_id: 'f', file_unique_id: 'f', file_size: 10 } });
+    expect(replies.at(-1)!.text).toContain('Это не JSON');
+    const big = await say(ADMIN, { document: { file_id: 'f', file_unique_id: 'f', file_size: 21 * 1024 * 1024 } });
+    expect(big.map((c) => c.method)).toEqual(['sendMessage']);
+  });
+
+  it.each([[ADMIN, 'sendMessage'], [CLIENT, 'leaveChat']])('добавлен в чат пользователем %i: %s', async (id, method) => {
+    const me = { id: 1, is_bot: true, first_name: 'bot' };
+    const done = await feed({ my_chat_member: {
+      chat: GROUP, date: 1, from: { id, is_bot: false, first_name: 'A' },
+      old_chat_member: { status: 'left', user: me }, new_chat_member: { status: 'member', user: me } } });
+    expect(done.map((c) => c.method)).toEqual([method]);
+  });
+
+  it('служебные события, боты и анонимные админы не сохраняются', async () => {
+    await say(CLIENT, { new_chat_title: 'x' }, GROUP);
+    await say(CLIENT, { pinned_message: { message_id: 1, date: 1, chat: GROUP } }, GROUP);
+    await say(CLIENT, { sender_chat: GROUP, text: 'анонимно' }, GROUP);
+    await say(CLIENT, { from: { id: 9, is_bot: true, first_name: 'b' }, text: 'бот' }, GROUP);
+    expect(db.messages()).toEqual([]);
+    await say(CLIENT, { photo: [], caption: 'спасибо' }, GROUP);
+    expect(db.messages()).toMatchObject([{ needsReply: false }]);
+  });
+});
