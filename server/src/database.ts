@@ -14,8 +14,10 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE TABLE IF NOT EXISTS employees (
     user_id INTEGER PRIMARY KEY, shift_start INTEGER NOT NULL, shift_end INTEGER NOT NULL,
-    days TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT 'support'
+    days TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT 'support',
+    reachable INTEGER NOT NULL DEFAULT 0, reminded INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS admins (username TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS messages (
     chat_id INTEGER NOT NULL, id INTEGER NOT NULL, user_id INTEGER NOT NULL,
     ts INTEGER NOT NULL, reply_to INTEGER, needs_reply INTEGER NOT NULL,
@@ -34,7 +36,15 @@ export const ROLES = ['support', 'kam', 'line2'] as const;
 export type Role = (typeof ROLES)[number];
 /** Смена без дней: коллега узнаётся и закрывает вопросы, но в среднее не входит. */
 export const NO_SHIFT: Shift = { start: 0, end: 0, days: [] };
-export interface Employee { shift: Shift; active: boolean; role: Role }
+export interface Employee {
+  shift: Shift;
+  active: boolean;
+  role: Role;
+  /** Нажал Start: бот может писать ему в личку. */
+  reachable: boolean;
+  /** Начало смены, о которой уже напомнили. */
+  reminded: number;
+}
 export interface Chat { id: number; title: string; messages: number; first: number | null; last: number | null }
 export interface Session { id: string; user_id: number; expires: number; token: string; previous: string | null; rotated: number }
 
@@ -50,8 +60,14 @@ export class Database implements OnApplicationShutdown {
     this.db = new Sqlite(config.dbPath);
     this.db.pragma('journal_mode = WAL');
     this.db.exec(SCHEMA);
-    if (!this.all<{ name: string }>('PRAGMA table_info(employees)').some((c) => c.name === 'role')) {
-      this.db.exec("ALTER TABLE employees ADD COLUMN role TEXT NOT NULL DEFAULT 'support'");
+    // Колонки, которых нет в базах прежних версий.
+    const columns = new Set(this.all<{ name: string }>('PRAGMA table_info(employees)').map((c) => c.name));
+    for (const [name, type] of [
+      ['role', "TEXT NOT NULL DEFAULT 'support'"],
+      ['reachable', 'INTEGER NOT NULL DEFAULT 0'],
+      ['reminded', 'INTEGER NOT NULL DEFAULT 0'],
+    ]) {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE employees ADD COLUMN ${name} ${type}`);
     }
   }
 
@@ -92,6 +108,10 @@ export class Database implements OnApplicationShutdown {
     return (rows as number[][]).map(([chatId, id, userId, ts, replyTo, needs]) => (
       { chatId, id, userId, ts, replyTo, needsReply: Boolean(needs) }
     ));
+  }
+
+  hasWritten(chatId: number, userId: number): boolean {
+    return this.all('SELECT 1 FROM messages WHERE chat_id=? AND user_id=? LIMIT 1', chatId, userId).length > 0;
   }
 
   // --- чаты ---
@@ -181,6 +201,14 @@ export class Database implements OnApplicationShutdown {
     this.run('UPDATE employees SET role=? WHERE user_id=?', role, id);
   }
 
+  setReachable(id: number, reachable: boolean) {
+    this.run('UPDATE employees SET reachable=? WHERE user_id=?', Number(reachable), id);
+  }
+
+  setReminded(id: number, start: number) {
+    this.run('UPDATE employees SET reminded=? WHERE user_id=?', start, id);
+  }
+
   setActive(id: number, active: boolean) {
     this.run('UPDATE employees SET active=? WHERE user_id=?', Number(active), id);
   }
@@ -191,13 +219,27 @@ export class Database implements OnApplicationShutdown {
   }
 
   employees(): Map<number, Employee> {
-    const rows = this.all<{ user_id: number; shift_start: number; shift_end: number; days: string; active: number; role: Role }>(
+    const rows = this.all<{ user_id: number; shift_start: number; shift_end: number; days: string; active: number; role: Role; reachable: number; reminded: number }>(
       'SELECT * FROM employees',
     );
     return new Map(rows.map((r) => [
       r.user_id,
-      { shift: { start: r.shift_start, end: r.shift_end, days: r.days.split('').map(Number) }, active: Boolean(r.active), role: r.role },
+      {
+        shift: { start: r.shift_start, end: r.shift_end, days: r.days.split('').map(Number) },
+        active: Boolean(r.active), role: r.role, reachable: Boolean(r.reachable), reminded: r.reminded,
+      },
     ]));
+  }
+
+  // --- админы, заданные по нику ---
+  admins(): { username: string; user_id: number }[] {
+    return this.all('SELECT * FROM admins');
+  }
+
+  /** false, если ник уже закреплён. */
+  claimAdmin(username: string, id: number): boolean {
+    if (this.admins().some((a) => a.username === username)) return false;
+    return this.run('INSERT INTO admins VALUES (?,?)', username, id) === 1;
   }
 
   // --- сессии дашборда ---

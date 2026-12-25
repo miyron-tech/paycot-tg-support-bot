@@ -5,6 +5,7 @@ import request from 'supertest';
 import { createApp } from './app.js';
 import { AuthService } from './auth/auth.service.js';
 import { BotService } from './bot/bot.service.js';
+import { RemindersService } from './bot/reminders.service.js';
 import { Config } from './config.js';
 import { Database, NO_SHIFT } from './database.js';
 
@@ -82,6 +83,30 @@ describe('вход', () => {
     expect(await say(CLIENT, { text: '/login' })).toEqual([]);
   });
 
+  it('админ по нику: права закрепляются за аккаунтом, а не за ником', async () => {
+    const start = (id: number, username?: string) =>
+      say(id, { text: '/login', from: { id, is_bot: false, first_name: 'A', username } });
+    expect(await start(50, 'Boss_One')).toEqual([]);
+    config.adminUsernames = new Set(['boss_one', 'boss_two']);
+    expect(await start(51, 'boss_on')).toEqual([]);
+    expect(await start(52)).toEqual([]);
+    const [reply] = await start(50, 'Boss_One');
+    const code = /<code>(.+?)<\/code>/.exec(reply.text)![1];
+    const { body } = await http().post('/api/auth/login').send({ code }).expect(200);
+    const open = () => http().get('/api/chats').set('Authorization', `Bearer ${body.accessToken}`);
+    await open().expect(200);
+
+    expect(await start(53, 'boss_one')).toEqual([]); // ник занял другой человек
+    expect(await start(50, 'new_name')).toHaveLength(1); // прежний владелец сменил ник
+    await say(54, { text: 'привет?', from: { id: 54, is_bot: false, first_name: 'B', username: 'Boss_Two' } }, GROUP);
+    expect((await http().get('/api/waiting').set('Authorization', `Bearer ${body.accessToken}`)).body.items).toEqual([]);
+    expect(await start(54, 'Boss_Two')).toHaveLength(1);
+
+    config.adminUsernames.delete('boss_one');
+    await open().expect(401);
+    expect(await start(50, 'new_name')).toEqual([]);
+  });
+
   it('код живёт 5 минут, новый отменяет прежний', async () => {
     const old = auth.issueCode(ADMIN);
     const fresh = auth.issueCode(ADMIN);
@@ -156,13 +181,17 @@ describe('дашборд', () => {
     await agent.post('/api/employees').send({ id: SUP, shift: ALWAYS }).expect(201);
     await agent.post('/api/employees').send({ id: SUP, shift: ALWAYS }).expect(409);
     const overview = (await agent.get('/api/overview?period=d').expect(200)).body;
-    expect(overview.stats).toEqual({ count: 1, offShift: 0, avg: 30, median: 30, max: 30 });
+    expect(overview.stats).toEqual({ count: 1, offShift: 0, avg: 30, median: 30, min: 30, max: 30 });
+    expect(overview.hours).toHaveLength(24);
+    expect(overview.hours[11]).toEqual({ hour: 11, count: 1, offShift: 0, avg: 30, median: 30, min: 30, max: 30 });
     expect(overview.series.at(-2)).toEqual({ at: '2025-12-03T11:00', avg: 30, count: 1 });
     expect(overview.series).toHaveLength(13);
     expect(overview.duty).toMatchObject({ now: true, people: [{ id: SUP }] });
     expect((await agent.get('/api/overview?period=w')).body.series).toHaveLength(7);
-    expect((await agent.get(`/api/clients/${CLIENT}?period=a`)).body).toMatchObject({ stats: { avg: 30 }, rows: [{ id: SUP }] });
-    expect((await agent.get(`/api/employees/${SUP}`)).body.rows[0]).toMatchObject({ id: CLIENT, avg: 30 });
+    expect((await agent.get(`/api/clients/${CLIENT}?period=a`)).body).toMatchObject({ stats: { avg: 30 }, rows: [{ id: SUP, min: 30 }] });
+    const details = (await agent.get(`/api/employees/${SUP}`)).body;
+    expect(details.rows[0]).toMatchObject({ id: CLIENT, avg: 30 });
+    expect(details.hours.filter((h: any) => h.count).map((h: any) => h.hour)).toEqual([11]);
 
     await agent.patch(`/api/employees/${SUP}`).send({ shift: { start: '18:00', end: '02:30', days: [4, 2] } }).expect(204);
     let [employee] = (await agent.get('/api/employees')).body;
@@ -282,6 +311,75 @@ describe('бот', () => {
   it('чужим отвечает только на /id', async () => {
     for (const text of ['/start', '/add', '/stats', '/wait', 'привет']) expect(await say(CLIENT, { text })).toEqual([]);
     expect((await say(CLIENT, { text: '/id' }))[0].text).toContain(String(CLIENT));
+  });
+
+  describe('напоминание перед сменой', () => {
+    const start = (from: object = {}) =>
+      say(SUP, { text: '/start', from: { id: SUP, is_bot: false, first_name: 'Саппорт', username: 'Sup_One', ...from } });
+    const at = (time: string) => vi.setSystemTime(new Date(`2025-12-03T${time}+05:00`)); // среда
+    const check = async () => {
+      calls = [];
+      await app.get(RemindersService).check();
+      return calls.filter((c) => c.method === 'sendMessage');
+    };
+    const answer = (reply: (method: string) => object | undefined) =>
+      app.get(BotService).bot.api.config.use((prev, method, payload) => {
+        const result = reply(method);
+        return result ? (Promise.resolve(result) as any) : prev(method, payload);
+      });
+
+    beforeEach(async () => {
+      at('01:40:00');
+      await say(CLIENT, { text: 'Где деньги?' }, GROUP);
+      db.addByUsername('sup_one', { start: 540, end: 1080, days: [2] });
+    });
+
+    it('Start узнаёт сотрудника по нику, напоминание приходит один раз за 15 минут', async () => {
+      answer((method) => (method === 'getChatMember' ? { ok: true, result: { status: 'member' } } : undefined));
+      at('08:50:00');
+      expect(await check()).toEqual([]); // ещё не нажал Start
+      expect((await start())[0].text).toContain('09:00–18:00');
+      expect(db.employees().get(SUP)).toMatchObject({ reachable: true });
+      at('08:44:59');
+      expect(await check()).toEqual([]);
+      at('08:45:00');
+      const [message] = await check();
+      expect(message).toMatchObject({ chat_id: SUP, parse_mode: 'HTML' });
+      expect(message.text).toContain('Смена в 09:00, через 15 мин');
+      expect(message.text).toMatch(/Ждут ответа: 1\n• <a href="https:\/\/t\.me\/c\/1234567890\/\d+">Чат &lt;1&gt;<\/a>: U&lt;1&gt; ждёт 7 ч 5 мин/);
+      at('08:46:00');
+      expect(await check()).toEqual([]);
+      vi.setSystemTime(new Date('2025-12-04T08:50:00+05:00')); // четверг, смены нет
+      expect(await check()).toEqual([]);
+    });
+
+    it('чужие чаты не показывает', async () => {
+      answer((method) => (method === 'getChatMember' ? { ok: true, result: { status: 'left' } } : undefined));
+      await start();
+      at('08:50:00');
+      const [{ text }] = await check();
+      expect(text).toContain('никто не ждёт');
+      expect(text).not.toContain('Чат');
+    });
+
+    it('сбой повторяется, остановленный бот больше не пишет', async () => {
+      let code = 500;
+      answer((method) => (method === 'getChatMember' ? { ok: false, error_code: 400, description: 'x' }
+        : method === 'sendMessage' && code ? { ok: false, error_code: code, description: 'x' } : undefined));
+      code = 0;
+      await start();
+      at('08:50:00');
+      code = 500;
+      await check();
+      expect(db.employees().get(SUP)).toMatchObject({ reachable: true, reminded: 0 });
+      code = 403;
+      await check();
+      expect(db.employees().get(SUP)?.reachable).toBe(false);
+      code = 0;
+      expect(await check()).toEqual([]);
+      await start();
+      expect(await check()).toHaveLength(1);
+    });
   });
 
   it('импортирует присланный файл', async () => {

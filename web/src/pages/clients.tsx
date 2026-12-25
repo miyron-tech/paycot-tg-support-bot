@@ -1,7 +1,8 @@
 import { EyeOff, Search, Undo2 } from 'lucide-react'
 import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Loaded, Page, PeopleTable, PeriodTabs, Person, StatCards, ResponseChart } from '@/components/common'
+import { Charts, Loaded, Page, PeriodTabs, Person, StatCards } from '@/components/common'
+import { PeopleTable } from '@/components/people-table'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -27,7 +28,7 @@ export function ClientsPage() {
           const found = items.filter((c) => c.name.toLowerCase().includes(text) || String(c.id).includes(text))
           return (
             <>
-              <Card className="py-0">
+              <Card className="overflow-hidden py-0">
                 {text && !found.length
                   ? <p className="px-4 py-6 text-center text-muted-foreground">Никого не нашли за этот период.</p>
                   : <PeopleTable rows={found} to="/clients" label="Клиент" step={50} />}
@@ -69,10 +70,10 @@ export function ClientPage() {
   return (
     <Page title={query.data?.name ?? 'Клиент'} back="/clients" actions={<PeriodTabs />}>
       <Loaded query={query}>
-        {({ stats, series, rows, username }) => (
+        {({ stats, series, hours, rows, username }) => (
           <>
             <StatCards stats={stats} />
-            <ResponseChart series={series} />
+            <Charts series={series} hours={hours} />
             <Card className="pb-0">
               <CardHeader>
                 <CardTitle>Кто отвечал</CardTitle>

@@ -92,22 +92,26 @@ export interface Stats {
   offShift: number
   avg: number | null
   median: number | null
+  min: number | null
   max: number | null
 }
 export interface Row extends Stats { id: number; name: string }
 export interface Point { at: string; avg: number | null; count: number }
+/** Час суток, в который клиент написал. */
+export interface Hour extends Stats { hour: number }
 export interface Shift { start: number; end: number; days: number[] }
 /** null: без смены */
 export type ShiftInput = { start: string; end: string; days: number[] } | null
 export interface Person { id: number; name: string; username: string | null }
 export type Role = 'support' | 'kam' | 'line2'
 /** id < 0: добавлен по нику и ещё не писал в чаты. */
-export interface Employee extends Person { role: Role; shift: Shift; active: boolean; onShift: boolean; stats: Stats }
-export interface Details { stats: Stats; series: Point[]; rows: Row[] }
+export interface Employee extends Person { role: Role; reachable: boolean; shift: Shift; active: boolean; onShift: boolean; stats: Stats }
+export interface Details { stats: Stats; series: Point[]; hours: Hour[]; rows: Row[] }
 export interface Overview {
   stats: Stats
   previous: Stats | null
   series: Point[]
+  hours: Hour[]
   employees: Row[]
   slowest: Row[]
   waiting: number

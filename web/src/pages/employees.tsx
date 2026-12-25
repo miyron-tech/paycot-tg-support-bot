@@ -1,9 +1,9 @@
 import { Plus, Search, UsersRound } from 'lucide-react'
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
 import { Empty, Loaded, Page, PeriodTabs, Person } from '@/components/common'
+import { PeopleTable } from '@/components/people-table'
 import { RolePicker, ShiftForm } from '@/components/shift-form'
-import { ShiftSchedule } from '@/components/shift-schedule'
+import { ShiftBoard } from '@/components/shift-board'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -11,9 +11,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Input } from '@/components/ui/input'
 import { type Employee, type Person as PersonData, type Role, type ShiftInput, api } from '@/lib/api'
 import { usePeriod } from '@/lib/context'
-import { ROLES, duration, plural, shiftLabel } from '@/lib/format'
+import { ROLES, shiftLabel } from '@/lib/format'
 import { useApi, useSave } from '@/lib/queries'
-import { cn } from '@/lib/utils'
 
 const MAX_SHOWN = 50
 /** id: null, если бот ещё не видел человека и знает только ник. */
@@ -114,27 +113,20 @@ export function EmployeesPage() {
           <Empty icon={UsersRound} title="Пока никого нет" text="Добавьте сотрудников и их смены. Вся уже собранная переписка посчитается сразу." />
         ) : (
           <>
+            {employees.some((e) => e.active) && <ShiftBoard employees={employees} />}
             <PeriodTabs />
-            <Card className="gap-0 divide-y py-0">
-              {employees.map((e) => (
-                <Link
-                  key={e.id} to={`/employees/${e.id}`}
-                  className={cn('flex items-center gap-3 px-4 py-3 outline-none hover:bg-muted/50 focus-visible:bg-muted', !e.active && 'text-muted-foreground')}
-                >
-                  <Person className="flex-1" name={e.name} note={<>
-                    {(e.onShift || !e.active) && <span className="sm:hidden">{e.active ? <span className="text-good">На смене</span> : 'В архиве'} · </span>}
-                    {ROLES[e.role]}, {shiftLabel(e.shift)}
-                  </>} />
-                  {e.onShift && <Badge variant="secondary" className="max-sm:hidden"><span className="size-1.5 rounded-full bg-good" aria-hidden /> На смене</Badge>}
-                  {!e.active && <Badge variant="outline" className="max-sm:hidden">В архиве</Badge>}
-                  <span className="flex min-w-20 flex-col text-right">
-                    <span className="font-medium whitespace-nowrap tabular-nums">{duration(e.stats.avg)}</span>
-                    <span className="text-xs text-muted-foreground">{plural(e.stats.count, 'ответ', 'ответа', 'ответов')}</span>
-                  </span>
-                </Link>
-              ))}
+            <Card className="overflow-hidden py-0">
+              <PeopleTable
+                to="/employees" label="Сотрудник" step={50}
+                rows={employees.map((e) => ({
+                  ...e.stats, id: e.id, name: e.name, muted: !e.active,
+                  note: <>{ROLES[e.role]}, {shiftLabel(e.shift)}</>,
+                  badge: e.onShift
+                    ? <Badge variant="secondary"><span className="size-1.5 rounded-full bg-good" aria-hidden /> На смене</Badge>
+                    : !e.active && <Badge variant="outline">В архиве</Badge>,
+                }))}
+              />
             </Card>
-            {employees.some((e) => e.active && e.shift.days.length) && <ShiftSchedule employees={employees} />}
           </>
         )}
       </Loaded>

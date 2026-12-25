@@ -43,6 +43,7 @@ export interface Stats {
   offShift: number;
   avg: number | null;
   median: number | null;
+  min: number | null;
   max: number | null;
 }
 
@@ -92,6 +93,16 @@ export function shiftIntervals(shift: Shift, zone: Zone, start: number, end: num
     if (s < e) out.push([s, e]);
   }
   return out;
+}
+
+/** Начало смены, до которого осталось не больше `within` секунд. */
+export function nextStart(shift: Shift, zone: Zone, now: number, within: number): number | null {
+  const today = zone.day(now);
+  for (const day of [today, today + 1]) {
+    const start = zone.at(day, shift.start);
+    if (shift.days.includes(weekday(day)) && start > now && start - now <= within) return start;
+  }
+  return null;
 }
 
 /** Сколько секунд интервала попало в смены. Окна между сменами не считаются. */
@@ -185,6 +196,7 @@ export function summarize(answers: Answer[]): Stats {
     offShift: answers.length - n,
     avg: n ? values.reduce((a, b) => a + b, 0) / n : null,
     median: n ? (n % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2) : null,
+    min: n ? values[0] : null,
     max: n ? values[n - 1] : null,
   };
 }

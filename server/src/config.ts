@@ -8,6 +8,8 @@ const ROOT = resolve(import.meta.dirname, '../..');
 export class Config {
   token = '';
   adminIds = new Set<number>();
+  /** В нижнем регистре, без @. */
+  adminUsernames = new Set<string>();
   zone = new Zone('Asia/Almaty');
   dbPath = ':memory:';
   jwtSecret = randomBytes(32).toString('hex');
@@ -34,6 +36,9 @@ export function loadConfig(): Config {
   const ids = env('ADMIN_IDS').split(',').map((x) => x.trim()).filter(Boolean);
   if (ids.some((x) => !/^\d+$/.test(x))) throw new Error('ADMIN_IDS должен содержать числовые ID через запятую');
   config.adminIds = new Set(ids.map(Number));
+  const names = env('ADMIN_USERNAMES').split(',').map((x) => x.trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
+  if (names.some((x) => !/^[a-z]\w{3,31}$/.test(x))) throw new Error('ADMIN_USERNAMES должен содержать ники Telegram через запятую');
+  config.adminUsernames = new Set(names);
   config.jwtSecret = env('JWT_SECRET');
   if (config.jwtSecret.length < 32) {
     throw new Error('JWT_SECRET в .env должен быть не короче 32 символов: openssl rand -hex 32');

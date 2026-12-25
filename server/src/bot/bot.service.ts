@@ -2,6 +2,7 @@ import { Injectable, Logger, type OnApplicationBootstrap, type OnApplicationShut
 import { Bot, type Context, GrammyError, InlineKeyboard, Keyboard } from 'grammy';
 import type { Message, User } from 'grammy/types';
 import { USERNAME } from '../api/dto.js';
+import { Admins } from '../auth/admins.service.js';
 import { AuthService } from '../auth/auth.service.js';
 import { Config } from '../config.js';
 import { ImportFailed, parseExport } from '../core/export.js';
@@ -33,7 +34,7 @@ const CONTENT = [
   'contact', 'poll', 'dice', 'story', 'paid_media', 'checklist', 'game',
 ] as const satisfies (keyof Message)[];
 
-const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+export const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const fullName = (u: { first_name?: string; last_name?: string }) => [u.first_name, u.last_name].filter(Boolean).join(' ');
 
 export function duration(seconds: number | null): string {
@@ -64,9 +65,14 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
     private readonly db: Database,
     private readonly stats: StatsService,
     private readonly auth: AuthService,
+    private readonly admins: Admins,
   ) {
     this.bot = new Bot(config.token || '0:test');
     this.bot.catch(({ error, ctx }) => this.log.error(`Обновление ${ctx.update.update_id}: ${String(error)}`));
+    this.bot.use((ctx, next) => {
+      if (ctx.from && !ctx.from.is_bot) this.admins.recognize(ctx.from.id, ctx.from.username);
+      return next();
+    });
     this.groups();
     this.privateChat();
   }
@@ -140,7 +146,7 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
       const { old_chat_member: old, new_chat_member: fresh, from, chat } = ctx.myChatMember;
       const joined = ['left', 'kicked'].includes(old.status) && ['member', 'administrator', 'restricted'].includes(fresh.status);
       if (!joined) return;
-      if (!this.config.adminIds.has(from.id)) {
+      if (!this.admins.has(from.id)) {
         this.log.warn(`Бота добавил не админ ${from.id}, выхожу из ${chat.id}`);
         await ctx.leaveChat();
         return;
@@ -157,9 +163,10 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
     const chat = this.bot.chatType('private');
     chat.command('id', (ctx) => ctx.reply(`Ваш ID: <code>${ctx.from.id}</code>`, { parse_mode: 'HTML' }));
 
-    const admin = chat.filter((ctx) => this.config.adminIds.has(ctx.from.id));
+    const admin = chat.filter((ctx) => this.admins.has(ctx.from.id));
     admin.use((ctx, next) => {
       this.db.upsertUser(ctx.from.id, fullName(ctx.from), ctx.from.username ?? null);
+      this.db.setReachable(ctx.from.id, true);
       return next();
     });
     admin.command(['start', 'cancel', 'help'], async (ctx) => {
@@ -218,6 +225,22 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
       if (step?.step === 'shift') return this.gotShift(ctx, step.who, ctx.message.text ?? '');
       if (ctx.message.document) return this.gotFile(ctx, ctx.message.document.file_size ?? 0);
       await ctx.reply(HELP);
+    });
+
+    // Сотрудник без прав админа: Start разрешает боту писать ему напоминания. Остальным бот не отвечает.
+    chat.command('start', async (ctx) => {
+      const { id, username } = ctx.from;
+      if (this.db.employees().has(id) || (username && this.db.findUsername(username, true))) {
+        this.db.upsertUser(id, fullName(ctx.from), username ?? null);
+      }
+      const employee = this.db.employees().get(id);
+      if (!employee?.active) return;
+      this.db.setReachable(id, true);
+      const { shift } = employee;
+      await ctx.reply(
+        '✅ Готово. За 15 минут до смены пришлю, какие клиенты в ваших чатах ждут ответа и сколько.\n\n' +
+          (shift.days.length ? `Ваша смена: ${shiftText(shift)} (${this.config.zone.name}).` : 'Смена пока не задана, её укажет администратор.'),
+      );
     });
   }
 

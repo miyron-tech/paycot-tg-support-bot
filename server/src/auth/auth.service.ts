@@ -1,8 +1,8 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { Config } from '../config.js';
 import { Database } from '../database.js';
+import { Admins } from './admins.service.js';
 
 export const ACCESS_TTL = 30 * 60;
 export const SESSION_TTL = 7 * 24 * 3600;
@@ -24,7 +24,7 @@ export class AuthService {
   constructor(
     private readonly jwt: JwtService,
     private readonly db: Database,
-    private readonly config: Config,
+    private readonly admins: Admins,
   ) {}
 
   /** Одноразовый код входа, его выдаёт бот админу в личке. Прежний код админа перестаёт работать. */
@@ -39,7 +39,7 @@ export class AuthService {
     const code = input.toUpperCase().replace(/[^A-Z0-9]/g, '');
     const found = this.codes.get(code);
     this.codes.delete(code);
-    if (!found || found.expires <= now() || !this.config.adminIds.has(found.userId)) {
+    if (!found || found.expires <= now() || !this.admins.has(found.userId)) {
       throw new UnauthorizedException('Код не подошёл или устарел. Получите новый в боте командой /login.');
     }
     const [sid, jti, at] = [randomId(), randomId(), now()];
@@ -82,7 +82,7 @@ export class AuthService {
       throw new UnauthorizedException('Нужно войти.');
     }
     const session = claims.typ === typ ? this.db.session(claims.sid) : undefined;
-    if (!session || session.expires <= now() || !this.config.adminIds.has(session.user_id)) {
+    if (!session || session.expires <= now() || !this.admins.has(session.user_id)) {
       throw new UnauthorizedException('Нужно войти.');
     }
     return claims;

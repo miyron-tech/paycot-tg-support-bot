@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { Admins } from './auth/admins.service.js';
 import { Config } from './config.js';
 import {
   type Answer, type Pending, type Stats, analyze, clock, coveredSeconds, onDuty, summarize,
@@ -11,6 +12,8 @@ export type Period = (typeof PERIODS)[number];
 const DAYS: Record<Period, number | null> = { d: 1, w: 7, m: 30, a: null };
 
 export interface Point { at: string; avg: number | null; count: number }
+/** Ответы на вопросы, заданные в этот час суток, за все дни периода. */
+export interface Hour extends Stats { hour: number }
 export interface Row extends Stats { id: number; name: string }
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -19,14 +22,14 @@ const now = () => Math.floor(Date.now() / 1000);
 export class StatsService {
   private cache?: { version: number; answers: Answer[]; waiting: Pending[] };
 
-  constructor(private readonly db: Database, private readonly config: Config) {}
+  constructor(private readonly db: Database, private readonly config: Config, private readonly admins: Admins) {}
 
   /** Вся история, пересчитывается только после изменения данных. */
   private load() {
     if (this.cache?.version !== this.db.version) {
       const shifts = new Map([...this.db.employees()].map(([id, e]) => [id, e.shift]));
       // Админы, которые сами не сотрудники поддержки, клиентами не считаются.
-      const ignored = new Set(this.config.adminIds);
+      const ignored = this.admins.ids();
       for (const u of this.db.users().values()) if (u.ignored) ignored.add(u.id);
       this.cache = { version: this.db.version, ...analyze(this.db.messages(), shifts, this.config.zone, ignored) };
     }
@@ -56,6 +59,20 @@ export class StatsService {
       .sort((a, b) => (b.avg ?? -1) - (a.avg ?? -1));
   }
 
+  /** Местный час, 0-23. */
+  private hour(ts: number): number {
+    return Math.floor(((ts + this.config.zone.offset(ts)) % 86400) / 3600);
+  }
+
+  private hours(answers: Answer[]): Hour[] {
+    const groups = Map.groupBy(answers, (a) => this.hour(a.asked));
+    return Array.from({ length: 24 }, (_, hour) => ({ hour, ...summarize(groups.get(hour) ?? []) }));
+  }
+
+  private details(answers: Answer[], period: Period) {
+    return { stats: summarize(answers), series: this.series(answers, period), hours: this.hours(answers) };
+  }
+
   /** График: сегодня по часам, до трёх месяцев по дням, дольше по месяцам. */
   private series(answers: Answer[], period: Period): Point[] {
     const { zone } = this.config;
@@ -63,8 +80,8 @@ export class StatsService {
     const keys: string[] = [];
     let key: (a: Answer) => string;
     if (period === 'd') {
-      key = (a) => `${isoDate(zone.day(a.asked))}T${clock(Math.floor(((a.asked + zone.offset(a.asked)) % 86400) / 3600) * 60)}`;
-      const hour = Math.floor(((now() + zone.offset(now())) % 86400) / 3600);
+      key = (a) => `${isoDate(zone.day(a.asked))}T${clock(this.hour(a.asked) * 60)}`;
+      const hour = this.hour(now());
       for (let h = 0; h <= hour; h++) keys.push(`${isoDate(today)}T${clock(h * 60)}`);
     } else {
       if (!answers.length) return [];
@@ -95,9 +112,8 @@ export class StatsService {
         (a) => a.asked >= this.since(period) - days * 86400 && a.asked < now() - days * 86400,
       ));
     return {
-      stats: summarize(answers),
+      ...this.details(answers, period),
       previous,
-      series: this.series(answers, period),
       employees: this.group(answers, 'employeeId').reverse(),
       slowest: this.group(answers, 'clientId').filter((r) => r.avg !== null).slice(0, 5),
       waiting: this.load().waiting.length,
@@ -127,6 +143,7 @@ export class StatsService {
     return {
       onShift: covered,
       items: this.load().waiting.map((p) => ({
+        chatId: p.chatId,
         clientId: p.clientId,
         client: users.get(p.clientId)?.name ?? String(p.clientId),
         chat: chats.get(p.chatId) ?? String(p.chatId),
@@ -144,11 +161,12 @@ export class StatsService {
     const stats = new Map(this.group(this.answers(period), 'employeeId').map((r) => [r.id, r]));
     const at = now();
     return [...this.db.employees()]
-      .map(([id, { shift, active, role }]) => ({
+      .map(([id, { shift, active, role, reachable }]) => ({
         id,
         name: users.get(id)?.name ?? String(id),
         username: users.get(id)?.username ?? null,
         role,
+        reachable,
         shift,
         active,
         onShift: active && coveredSeconds([shift], this.config.zone, at, at + 1) > 0,
@@ -159,7 +177,7 @@ export class StatsService {
 
   employee(id: number, period: Period) {
     const answers = this.answers(period, { employeeId: id });
-    return { stats: summarize(answers), series: this.series(answers, period), rows: this.group(answers, 'clientId') };
+    return { ...this.details(answers, period), rows: this.group(answers, 'clientId') };
   }
 
   clients(period: Period) {
@@ -168,6 +186,6 @@ export class StatsService {
 
   client(id: number, period: Period) {
     const answers = this.answers(period, { clientId: id });
-    return { stats: summarize(answers), series: this.series(answers, period), rows: this.group(answers, 'employeeId') };
+    return { ...this.details(answers, period), rows: this.group(answers, 'employeeId') };
   }
 }

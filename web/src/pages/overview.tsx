@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowUp, ChevronRight, CircleCheck, Moon, UsersRound } from 'lucide-react'
 import { Link } from 'react-router-dom'
-import { Empty, Loaded, Page, PeopleTable, PeriodTabs, StatCards, ResponseChart } from '@/components/common'
+import { Charts, Empty, Loaded, Page, PeriodTabs, StatCards } from '@/components/common'
+import { PeopleTable } from '@/components/people-table'
 import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import type { Overview, Period } from '@/lib/api'
@@ -68,8 +69,8 @@ export function OverviewPage() {
                 <Link to="/waiting">Ответа ждут {plural(data.waiting, 'клиент', 'клиента', 'клиентов')} <ChevronRight /></Link>
               </Button>
             )}
-            <ResponseChart series={data.series} />
-            <div className="grid gap-4 lg:grid-cols-2 lg:gap-6">
+            <Charts series={data.series} hours={data.hours} />
+            <div className="grid gap-4 lg:gap-6">
               <Card className="pb-0">
                 <CardHeader>
                   <CardTitle>Команда</CardTitle>

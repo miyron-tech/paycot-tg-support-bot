@@ -8,9 +8,10 @@ RUN npm run build
 FROM node:22-slim AS server
 WORKDIR /app/server
 COPY server/package*.json ./
-RUN npm ci --no-audit --no-fund
+# Бинарник SQLite уже лежит в пакете, без --ignore-scripts npm собирает его заново и требует Python.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY server ./
-RUN npm run build && npm prune --omit=dev --no-audit --no-fund
+RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
 FROM node:22-slim
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8080

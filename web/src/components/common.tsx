@@ -1,23 +1,27 @@
 import type { UseQueryResult } from '@tanstack/react-query'
 import { ArrowLeft, type LucideIcon, RefreshCw } from 'lucide-react'
-import { type ReactNode, Suspense, lazy, useState } from 'react'
+import { type ReactNode, Suspense, lazy } from 'react'
 import { Link } from 'react-router-dom'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import type { Period, Point, Row, Stats } from '@/lib/api'
+import type { Hour, Period, Point, Stats } from '@/lib/api'
 import { usePeriod } from '@/lib/context'
-import { duration, initials, plural } from '@/lib/format'
+import { duration, initials } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 // Библиотека графиков тяжёлая, грузим её отдельно от остального.
-const Chart = lazy(() => import('@/components/response-chart'))
-export const ResponseChart = ({ series }: { series: Point[] }) => (
-  <Suspense fallback={<Skeleton className="h-80 rounded-xl" />}><Chart series={series} /></Suspense>
-)
+const LazyCharts = lazy(() => import('@/components/response-chart'))
+export function Charts({ series, hours }: { series: Point[]; hours: Hour[] }) {
+  const [period] = usePeriod()
+  return (
+    <Suspense fallback={<Skeleton className="h-80 rounded-xl" />}>
+      <LazyCharts series={series} hours={hours} today={period === 'd'} />
+    </Suspense>
+  )
+}
 
 export const PERIODS: Record<Period, string> = { d: 'Сегодня', w: '7 дней', m: '30 дней', a: 'Всё время' }
 
@@ -104,63 +108,23 @@ export function Person({ name, note, className }: { name: string; note?: ReactNo
 
 export function StatCards({ stats, delta }: { stats: Stats; delta?: ReactNode }) {
   const cards: [string, string, ReactNode][] = [
-    ['Среднее время ответа', duration(stats.avg), delta],
+    ['Среднее', duration(stats.avg), delta],
     ['Медиана', duration(stats.median), 'половина ответов быстрее'],
-    ['Самый долгий', duration(stats.max), null],
+    ['Минимум', duration(stats.min), 'самый быстрый ответ'],
+    ['Максимум', duration(stats.max), 'самый долгий ответ'],
     ['Ответов', stats.count.toLocaleString('ru'), stats.offShift > 0 && `и ещё ${stats.offShift} вне смены, в среднее не входят`],
   ]
   return (
-    <dl className="grid grid-cols-2 gap-3 md:gap-4 lg:grid-cols-4">
+    <dl className="grid grid-cols-2 gap-3 md:gap-4 lg:grid-cols-5">
       {cards.map(([label, value, note], i) => (
-        <Card key={label} className={cn('gap-1', i === 0 && 'max-lg:col-span-2', i === 3 && 'max-lg:col-span-2')}>
+        <Card key={label} className={cn('gap-1', i === 0 && 'max-lg:col-span-2')}>
           <CardContent className="flex flex-col gap-1">
             <dt className="text-muted-foreground">{label}</dt>
-            <dd className={cn('font-semibold tracking-tight whitespace-nowrap', i === 0 ? 'text-3xl' : 'text-xl sm:text-2xl')}>{value}</dd>
+            <dd className={cn('font-semibold tracking-tight whitespace-nowrap', i === 0 ? 'text-3xl lg:text-2xl' : 'text-xl sm:text-2xl')}>{value}</dd>
             {note && <dd className="text-xs text-muted-foreground">{note}</dd>}
           </CardContent>
         </Card>
       ))}
     </dl>
-  )
-}
-
-/** Люди и их время ответа. В узкой карточке остаются имя и среднее. */
-export function PeopleTable({ rows, to, label, step = 10 }: { rows: Row[]; to: string; label: string; step?: number }) {
-  const [shown, setShown] = useState(step)
-  if (!rows.length) return <p className="px-4 py-6 text-center text-muted-foreground">За этот период ответов нет.</p>
-  return (
-    <div className="@container">
-      <Table>
-        <TableHeader>
-          <TableRow className="hover:bg-transparent">
-            <TableHead className="pl-4">{label}</TableHead>
-            <TableHead className="hidden text-right @lg:table-cell">Ответов</TableHead>
-            <TableHead className="hidden text-right @lg:table-cell">Медиана</TableHead>
-            <TableHead className="hidden text-right @lg:table-cell">Максимум</TableHead>
-            <TableHead className="pr-4 text-right">Среднее</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.slice(0, shown).map((r) => (
-            <TableRow key={r.id} className="relative">
-              <TableCell className="w-full max-w-0 pl-4">
-                <Link to={`${to}/${r.id}`} className="outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring">
-                  <Person name={r.name} note={<span className="@lg:hidden">{plural(r.count, 'ответ', 'ответа', 'ответов')}</span>} />
-                </Link>
-              </TableCell>
-              <TableCell className="hidden text-right tabular-nums @lg:table-cell">{r.count}</TableCell>
-              <TableCell className="hidden text-right whitespace-nowrap tabular-nums @lg:table-cell">{duration(r.median)}</TableCell>
-              <TableCell className="hidden text-right whitespace-nowrap tabular-nums @lg:table-cell">{duration(r.max)}</TableCell>
-              <TableCell className="pr-4 text-right font-medium whitespace-nowrap tabular-nums">{duration(r.avg)}</TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-      {rows.length > shown && (
-        <Button variant="ghost" className="h-11 w-full rounded-none border-t" onClick={() => setShown(shown + step)}>
-          Показать ещё, осталось {rows.length - shown}
-        </Button>
-      )}
-    </div>
   )
 }
