@@ -42,10 +42,17 @@ export class ApiController {
 
   @Post('employees')
   addEmployee(@Body() body: AddEmployeeDto) {
-    if (this.db.employees().has(body.id)) throw new ConflictException('Этот сотрудник уже добавлен.');
-    if (!this.db.users().has(body.id)) this.db.upsertUser(body.id, String(body.id));
-    this.db.setEmployee(body.id, toShift(body.shift));
-    return { id: body.id };
+    const { username } = body;
+    let id = username === undefined ? body.id : (this.db.findUsername(username) ?? this.db.findUsername(username, true))?.id;
+    if (id !== undefined && this.db.employees().has(id)) throw new ConflictException('Этот сотрудник уже добавлен.');
+    if (username !== undefined) {
+      id = this.db.addByUsername(username, toShift(body.shift));
+    } else {
+      if (!this.db.users().has(id!)) this.db.upsertUser(id!, String(id));
+      this.db.setEmployee(id!, toShift(body.shift));
+    }
+    if (body.role) this.db.setRole(id!, body.role);
+    return { id };
   }
 
   @Get('employees/:id')
@@ -58,7 +65,8 @@ export class ApiController {
   @HttpCode(204)
   editEmployee(@Param('id', ParseIntPipe) id: number, @Body() body: EditEmployeeDto) {
     this.requireEmployee(id);
-    if (body.shift) this.db.setEmployee(id, toShift(body.shift));
+    if (body.shift !== undefined) this.db.setEmployee(id, toShift(body.shift));
+    if (body.role) this.db.setRole(id, body.role);
     if (body.active !== undefined) this.db.setActive(id, body.active);
   }
 

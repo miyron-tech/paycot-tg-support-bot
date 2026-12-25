@@ -44,7 +44,7 @@ export function ShiftSchedule({ employees }: { employees: Employee[] }) {
   const { timezone } = useSession()
   // Порядок по ID: цвет человека не меняется, когда других переименовали или отправили в архив.
   const colors = new Map(employees.toSorted((a, b) => a.id - b.id).map((e, i) => [e.id, color(i)]))
-  const active = employees.filter((e) => e.active)
+  const active = employees.filter((e) => e.active && e.shift.days.length)
   const now = nowIn(timezone)
 
   return (

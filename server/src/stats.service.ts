@@ -144,10 +144,11 @@ export class StatsService {
     const stats = new Map(this.group(this.answers(period), 'employeeId').map((r) => [r.id, r]));
     const at = now();
     return [...this.db.employees()]
-      .map(([id, { shift, active }]) => ({
+      .map(([id, { shift, active, role }]) => ({
         id,
         name: users.get(id)?.name ?? String(id),
         username: users.get(id)?.username ?? null,
+        role,
         shift,
         active,
         onShift: active && coveredSeconds([shift], this.config.zone, at, at + 1) > 0,

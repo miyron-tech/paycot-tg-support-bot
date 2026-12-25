@@ -1,6 +1,7 @@
 import { Injectable, Logger, type OnApplicationBootstrap, type OnApplicationShutdown } from '@nestjs/common';
 import { Bot, type Context, GrammyError, InlineKeyboard, Keyboard } from 'grammy';
 import type { Message, User } from 'grammy/types';
+import { USERNAME } from '../api/dto.js';
 import { AuthService } from '../auth/auth.service.js';
 import { Config } from '../config.js';
 import { ImportFailed, parseExport } from '../core/export.js';
@@ -48,7 +49,8 @@ const statsText = (s: Stats) =>
   `Среднее время ответа: <b>${duration(s.avg)}</b>\nМедиана: ${duration(s.median)}\nМаксимум: ${duration(s.max)}\n` +
   `Ответов: ${s.count}${s.offShift ? `\nОтветов вне смены (не в среднем): ${s.offShift}` : ''}`;
 
-type Step = { step: 'user' } | { step: 'shift'; id: number };
+/** who: ID или ник человека, которого бот ещё не видел. */
+type Step = { step: 'user' } | { step: 'shift'; who: number | string };
 
 @Injectable()
 export class BotService implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -213,7 +215,7 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
     admin.on('message', async (ctx) => {
       const step = this.steps.get(ctx.from.id);
       if (step?.step === 'user') return this.gotUser(ctx, ctx.message);
-      if (step?.step === 'shift') return this.gotShift(ctx, step.id, ctx.message.text ?? '');
+      if (step?.step === 'shift') return this.gotShift(ctx, step.who, ctx.message.text ?? '');
       if (ctx.message.document) return this.gotFile(ctx, ctx.message.document.file_size ?? 0);
       await ctx.reply(HELP);
     });
@@ -235,12 +237,8 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
       user = known.get(Number(m.text)) ?? { id: Number(m.text), name: m.text, username: null };
     } else if (m.text?.startsWith('@')) {
       user = this.db.findUsername(m.text.slice(1).trim());
-      if (!user) {
-        return ctx.reply(
-          `Я ещё не видел ${m.text.slice(0, 40)} в чатах, а Telegram не даёт ботам узнать ID по нику. ` +
-            'Нажмите кнопку «👤 Выбрать сотрудника» под полем ввода и найдите его там по этому нику.',
-        );
-      }
+      const username = m.text.slice(1).trim();
+      if (!user && USERNAME.test(username)) return this.askShift(ctx, username);
     }
     if (!user) {
       return ctx.reply(
@@ -248,18 +246,24 @@ export class BotService implements OnApplicationBootstrap, OnApplicationShutdown
       );
     }
     this.db.upsertUser(user.id, user.name, user.username);
-    this.steps.set(ctx.from!.id, { step: 'shift', id: user.id });
+    return this.askShift(ctx, user.id);
+  }
+
+  private async askShift(ctx: Context, who: number | string) {
+    this.steps.set(ctx.from!.id, { step: 'shift', who });
     await ctx.reply(SHIFT_HELP, { parse_mode: 'HTML', reply_markup: { remove_keyboard: true } });
   }
 
-  private async gotShift(ctx: Context, id: number, text: string) {
+  private async gotShift(ctx: Context, who: number | string, text: string) {
     try {
       const shift = parseShift(text);
+      const id = typeof who === 'string' ? this.db.addByUsername(who, shift) : who;
       this.db.setEmployee(id, shift);
       this.steps.delete(ctx.from!.id);
       await ctx.reply(
         `✅ Сохранено. Смена: ${shiftText(shift)} (${this.config.zone.name}).\n` +
-          'Вся собранная история пересчитана с этой сменой. Изменить её можно в дашборде: /login',
+          (id < 0 ? `Узнаю @${who} по нику, когда он напишет в чат. ` : 'Вся собранная история пересчитана с этой сменой. ') +
+          'Изменить смену можно в дашборде: /login',
       );
     } catch (e) {
       if (e instanceof GrammyError) throw e;

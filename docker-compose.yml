@@ -1,0 +1,27 @@
+# Наружу порт не публикуется: в интернет смотрит Caddy из /opt/buydone и ходит сюда по имени контейнера.
+name: sla-bot
+
+services:
+  bot:
+    build: .
+    container_name: sla-bot
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      DB_PATH: data/bot.db
+    volumes:
+      - data:/app/data
+    networks: [web]
+    logging:
+      options: { max-size: 10m, max-file: '3' }
+
+volumes:
+  data:
+
+networks:
+  web:
+    external: true
+    name: buydone_buydone

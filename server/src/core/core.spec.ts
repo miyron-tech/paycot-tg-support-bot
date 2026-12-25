@@ -161,7 +161,7 @@ it('база: сотрудник, архив и превращение груп�
   const shift = parseShift('22-6 пн-пт');
   db.setEmployee(5, shift);
   db.setActive(5, false);
-  expect([...db.employees()]).toEqual([[5, { shift, active: false }]]);
+  expect([...db.employees()]).toEqual([[5, { shift, active: false, role: 'support' }]]);
   db.upsertChat(-10, 'x');
   const msg = { chatId: -10, id: 2, userId: 1, ts: 100, replyTo: 1, needsReply: true };
   db.addMessages([msg]);

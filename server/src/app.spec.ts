@@ -6,7 +6,7 @@ import { createApp } from './app.js';
 import { AuthService } from './auth/auth.service.js';
 import { BotService } from './bot/bot.service.js';
 import { Config } from './config.js';
-import { Database } from './database.js';
+import { Database, NO_SHIFT } from './database.js';
 
 const [ADMIN, SUP, CLIENT] = [1000, 100, 1];
 const GROUP = { id: -1001234567890, type: 'supergroup', title: 'Чат <1>' };
@@ -184,6 +184,42 @@ describe('дашборд', () => {
     expect(db.employees().size).toBe(0);
   });
 
+  it('добавленный по нику узнаётся по первому сообщению, история пересчитывается', async () => {
+    const add = (body: object) => agent.post('/api/employees').send(body);
+    await add({ username: 'Kam_One', role: 'kam', shift: null }).expect(201, { id: -1 });
+    await add({ username: 'sup_one', shift: ALWAYS }).expect(201, { id: -2 });
+    await add({ username: 'SUP_ONE', shift: ALWAYS }).expect(409);
+    await add({ username: 'a b', shift: ALWAYS }).expect(400);
+    await agent.patch('/api/employees/-2').send({ role: 'boss' }).expect(400);
+    await agent.patch('/api/employees/-2').send({ role: 'line2' }).expect(204);
+    expect((await agent.get('/api/candidates')).body).toEqual([]);
+
+    await say(CLIENT, { text: 'Где деньги?' }, GROUP, now() - 60);
+    await say(SUP, { text: 'Смотрю' }, GROUP, now() - 30); // ника ещё нет: считается клиентом
+    expect((await agent.get('/api/waiting')).body.items).toHaveLength(2);
+    const from = { id: SUP, is_bot: false, first_name: 'Саппорт', username: 'Sup_One' };
+    await say(SUP, { text: 'ок', from }, GROUP);
+    expect((await agent.get('/api/waiting')).body.items).toEqual([]);
+    const list = (await agent.get('/api/employees?period=d')).body;
+    expect(list.map((e: any) => [e.id, e.role, e.shift.days.length, e.stats.avg])).toEqual([[-1, 'kam', 0, null], [SUP, 'line2', 7, 30]]);
+    expect(db.users().has(-2)).toBe(false);
+
+    await agent.delete('/api/employees/-1').expect(204);
+    expect(db.users().has(-1)).toBe(false);
+  });
+
+  it('без смены: ответ закрывает вопрос, но не входит в среднее', async () => {
+    db.setEmployee(SUP, NO_SHIFT);
+    await say(CLIENT, { text: '?' }, GROUP, now() - 60);
+    await say(SUP, { text: 'да' }, GROUP, now() - 30);
+    const { stats, waiting, duty } = (await agent.get('/api/overview')).body;
+    expect([stats.count, stats.offShift, waiting, duty]).toEqual([0, 1, 0, { now: false, start: null, people: [] }]);
+    await agent.patch(`/api/employees/${SUP}`).send({ shift: ALWAYS }).expect(204);
+    expect((await agent.get('/api/overview')).body.stats.avg).toBe(30);
+    await agent.patch(`/api/employees/${SUP}`).send({ shift: null }).expect(204);
+    expect(db.employees().get(SUP)?.shift.days).toEqual([]);
+  });
+
   it('ждут ответа: ссылка на сообщение и время только в смену', async () => {
     db.setEmployee(SUP, { start: 11 * 60 + 50, end: 18 * 60, days: DAYS });
     await say(CLIENT, { text: 'Алло?' }, GROUP, now() - 3600);
@@ -229,7 +265,10 @@ describe('бот', () => {
 
   it('добавляет по нику, пересылке и ID', async () => {
     await say(ADMIN, { text: '/add' });
-    expect((await say(ADMIN, { text: '@Some_Sup' }))[0].text).toContain('Выбрать сотрудника');
+    expect((await say(ADMIN, { text: '@плохой ник' }))[0].text).toContain('Не удалось');
+    expect((await say(ADMIN, { text: '@New_Sup' }))[0].text).toContain('время смены');
+    expect((await say(ADMIN, { text: '9-18' }))[0].text).toContain('Узнаю @New_Sup по нику');
+    await say(ADMIN, { text: '/add' });
     db.upsertUser(SUP, 'Саппорт', 'some_sup');
     expect((await say(ADMIN, { text: '@Some_Sup' }))[0].text).toContain('время смены');
     await say(ADMIN, { text: '/add' });

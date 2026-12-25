@@ -1,4 +1,4 @@
-import type { Shift } from './api'
+import type { Role, Shift } from './api'
 
 export const DAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
 export const DAY_FULL = ['Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота', 'Воскресенье']
@@ -29,6 +29,10 @@ export function shiftDays({ days }: Shift): string {
 
 export const shiftHours = ({ start, end }: Shift) =>
   start === end ? (start ? `сутки с ${clock(start)}` : 'круглосуточно') : `${clock(start)}–${clock(end)}`
+
+export const shiftLabel = (shift: Shift) => (shift.days.length ? `${shiftHours(shift)}, ${shiftDays(shift)}` : 'без смены')
+
+export const ROLES: Record<Role, string> = { support: 'Суппорт', kam: 'КАМ', line2: '2-я линия' }
 
 export const dateTime = (ts: number, timeZone: string) =>
   new Date(ts * 1000).toLocaleString('ru', { timeZone, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })

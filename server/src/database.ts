@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE TABLE IF NOT EXISTS employees (
     user_id INTEGER PRIMARY KEY, shift_start INTEGER NOT NULL, shift_end INTEGER NOT NULL,
-    days TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
+    days TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT 'support'
 );
 CREATE TABLE IF NOT EXISTS messages (
     chat_id INTEGER NOT NULL, id INTEGER NOT NULL, user_id INTEGER NOT NULL,
@@ -30,7 +30,11 @@ CREATE TABLE IF NOT EXISTS sessions (
 const MIGRATED_SHIFT = -1_000_000_000;
 
 export interface User { id: number; name: string; username: string | null; ignored: number }
-export interface Employee { shift: Shift; active: boolean }
+export const ROLES = ['support', 'kam', 'line2'] as const;
+export type Role = (typeof ROLES)[number];
+/** Смена без дней: коллега узнаётся и закрывает вопросы, но в среднее не входит. */
+export const NO_SHIFT: Shift = { start: 0, end: 0, days: [] };
+export interface Employee { shift: Shift; active: boolean; role: Role }
 export interface Chat { id: number; title: string; messages: number; first: number | null; last: number | null }
 export interface Session { id: string; user_id: number; expires: number; token: string; previous: string | null; rotated: number }
 
@@ -46,6 +50,9 @@ export class Database implements OnApplicationShutdown {
     this.db = new Sqlite(config.dbPath);
     this.db.pragma('journal_mode = WAL');
     this.db.exec(SCHEMA);
+    if (!this.all<{ name: string }>('PRAGMA table_info(employees)').some((c) => c.name === 'role')) {
+      this.db.exec("ALTER TABLE employees ADD COLUMN role TEXT NOT NULL DEFAULT 'support'");
+    }
   }
 
   onApplicationShutdown() {
@@ -113,6 +120,7 @@ export class Database implements OnApplicationShutdown {
 
   // --- люди ---
   upsertUser(id: number, name: string, username: string | null = null) {
+    if (username) this.claimEmployee(id, username);
     this.run(
       `INSERT INTO users(id, name, username) VALUES (?,?,?)
        ON CONFLICT(id) DO UPDATE SET name=excluded.name, username=excluded.username`,
@@ -120,13 +128,28 @@ export class Database implements OnApplicationShutdown {
     );
   }
 
+  /**
+   * Бот не может узнать ID по нику, поэтому добавленный по нику сотрудник хранится под временным
+   * отрицательным ID и получает настоящий, как только человек с этим ником напишет.
+   */
+  private claimEmployee(id: number, username: string) {
+    const expected = this.findUsername(username, true);
+    if (!expected || id < 0) return;
+    this.db.transaction(() => {
+      this.run('UPDATE OR IGNORE employees SET user_id=? WHERE user_id=?', id, expected.id);
+      this.deleteEmployee(expected.id);
+    })();
+  }
+
   users(): Map<number, User> {
     return new Map(this.all<User>('SELECT * FROM users').map((u) => [u.id, u]));
   }
 
   /** Ник мог перейти к другому человеку: при неоднозначности не угадываем. */
-  findUsername(username: string): User | undefined {
-    const rows = this.all<User>('SELECT * FROM users WHERE username = ? COLLATE NOCASE', username);
+  findUsername(username: string, expected = false): User | undefined {
+    const rows = this.all<User>(
+      `SELECT * FROM users WHERE username = ? COLLATE NOCASE AND id ${expected ? '<' : '>'} 0`, username,
+    );
     return rows.length === 1 ? rows[0] : undefined;
   }
 
@@ -137,10 +160,25 @@ export class Database implements OnApplicationShutdown {
   // --- сотрудники ---
   setEmployee(id: number, shift: Shift) {
     this.run(
-      `INSERT INTO employees VALUES (?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET
+      `INSERT INTO employees(user_id, shift_start, shift_end, days) VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
        shift_start=excluded.shift_start, shift_end=excluded.shift_end, days=excluded.days`,
       id, shift.start, shift.end, shift.days.join(''),
     );
+  }
+
+  /** Добавляет по нику. ID известен сразу, если бот уже видел человека. */
+  addByUsername(username: string, shift: Shift): number {
+    let id = (this.findUsername(username) ?? this.findUsername(username, true))?.id;
+    if (id === undefined) {
+      id = Math.min(0, ...this.users().keys()) - 1;
+      this.upsertUser(id, `@${username}`, username);
+    }
+    this.setEmployee(id, shift);
+    return id;
+  }
+
+  setRole(id: number, role: Role) {
+    this.run('UPDATE employees SET role=? WHERE user_id=?', role, id);
   }
 
   setActive(id: number, active: boolean) {
@@ -148,16 +186,17 @@ export class Database implements OnApplicationShutdown {
   }
 
   deleteEmployee(id: number): boolean {
+    if (id < 0) this.run('DELETE FROM users WHERE id=?', id);
     return this.run('DELETE FROM employees WHERE user_id=?', id) === 1;
   }
 
   employees(): Map<number, Employee> {
-    const rows = this.all<{ user_id: number; shift_start: number; shift_end: number; days: string; active: number }>(
+    const rows = this.all<{ user_id: number; shift_start: number; shift_end: number; days: string; active: number; role: Role }>(
       'SELECT * FROM employees',
     );
     return new Map(rows.map((r) => [
       r.user_id,
-      { shift: { start: r.shift_start, end: r.shift_end, days: r.days.split('').map(Number) }, active: Boolean(r.active) },
+      { shift: { start: r.shift_start, end: r.shift_end, days: r.days.split('').map(Number) }, active: Boolean(r.active), role: r.role },
     ]));
   }
 

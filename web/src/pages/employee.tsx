@@ -1,7 +1,7 @@
 import { Archive, ArchiveRestore, Trash2 } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { Empty, Loaded, Page, PeopleTable, PeriodTabs, StatCards, ResponseChart } from '@/components/common'
-import { ShiftForm } from '@/components/shift-form'
+import { RolePicker, ShiftForm } from '@/components/shift-form'
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
@@ -9,7 +9,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { type Details, type Employee, type ShiftInput, api } from '@/lib/api'
+import { type Details, type Employee, type Role, type ShiftInput, api } from '@/lib/api'
 import { usePeriod } from '@/lib/context'
 import { useApi, useSave } from '@/lib/queries'
 
@@ -17,6 +17,7 @@ function Manage({ employee: e }: { employee: Employee }) {
   const navigate = useNavigate()
   const path = `employees/${e.id}`
   const shift = useSave((value: ShiftInput) => api('PATCH', path, { shift: value }), 'Смена сохранена, статистика пересчитана')
+  const role = useSave((value: Role) => api('PATCH', path, { role: value }), 'Роль сохранена')
   const archive = useSave((active: boolean) => api('PATCH', path, { active }), e.active ? 'Сотрудник в архиве' : 'Сотрудник возвращён')
   const remove = useSave(async () => {
     await api('DELETE', path)
@@ -26,10 +27,13 @@ function Manage({ employee: e }: { employee: Employee }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Смена</CardTitle>
-        <CardDescription>{e.username ? `@${e.username}, ` : ''}ID {e.id}</CardDescription>
+        <CardTitle>Роль и смена</CardTitle>
+        <CardDescription>
+          {e.id < 0 ? `@${e.username}: ещё не писал в чатах с ботом, узнаем по нику` : `${e.username ? `@${e.username}, ` : ''}ID ${e.id}`}
+        </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        <RolePicker value={e.role} disabled={role.isPending} onChange={role.mutate} />
         <ShiftForm key={JSON.stringify(e.shift)} initial={e.shift} busy={shift.isPending} submit="Сохранить смену" onSubmit={shift.mutate} />
         <div className="grid grid-cols-2 gap-2 border-t pt-4">
           <Button variant="outline" className="h-10" disabled={archive.isPending} onClick={() => archive.mutate(!e.active)}>
